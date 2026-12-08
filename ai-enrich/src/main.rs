@@ -15,7 +15,7 @@ use crate::enrichment::EnrichmentRunner;
 #[command(
     author,
     version,
-    about = "Enrich parse-ia folders with OpenAI structured outputs"
+    about = "Enrich parse-ia folders with Claude structured outputs"
 )]
 struct Cli {
     /// Path to the YAML configuration file. Defaults to ./config.yml
@@ -32,7 +32,7 @@ struct Cli {
     /// Only process the first N parsed email folders
     #[arg(long)]
     limit: Option<usize>,
-    /// Build the request payloads without calling OpenAI
+    /// Build the request payloads without calling the Claude API
     #[arg(long)]
     dry_run: bool,
 }

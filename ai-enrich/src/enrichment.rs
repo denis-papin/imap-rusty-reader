@@ -3,7 +3,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use jsonschema::validator_for;
 use regex::Regex;
@@ -14,8 +16,8 @@ use walkdir::WalkDir;
 
 use crate::agents::AgentsSpec;
 use crate::client::{
-    OpenAiClient, ResponseContentItem, ResponseEnvelope, ResponseInputItem, ResponseTextConfig,
-    ResponsesRequest, json_schema_format,
+    ClaudeClient, ContentBlock, ImageSource, Message, MessagesRequest, OutputConfig,
+    ResponseEnvelope, SystemBlock, json_schema_format,
 };
 use crate::config::{Account, Config};
 
@@ -81,7 +83,6 @@ struct MetaFile {
     input_hash: String,
     model: String,
     agents_file: String,
-    prompt_cache_key: String,
     response_id: Option<String>,
     usage: Option<Value>,
     completed_at: String,
@@ -105,13 +106,19 @@ impl EnrichmentRunner {
             return Ok(());
         }
 
+        if !self.config.ai_model.starts_with("claude-") {
+            bail!(
+                "`aiModel: {}` is not a Claude model; use for example `claude-haiku-5-5`",
+                self.config.ai_model
+            );
+        }
         let api_key = cobra_config::resolve_secret(
             self.config
                 .ai_api_key
                 .as_deref()
-                .unwrap_or("=${OPENAI_API_KEY}"),
+                .unwrap_or("=${ANTHROPIC_API_KEY}"),
         )?;
-        let client = OpenAiClient::new(
+        let client = ClaudeClient::new(
             api_key,
             self.config.ai_base_url.as_deref(),
             self.config.ai_timeout_seconds,
@@ -177,7 +184,7 @@ impl EnrichmentRunner {
 
     async fn process_job(
         &self,
-        client: &OpenAiClient,
+        client: &ClaudeClient,
         validator: &jsonschema::Validator,
         agents: &AgentsSpec,
         job: &EmailJob,
@@ -196,13 +203,10 @@ impl EnrichmentRunner {
             .with_context(|| format!("unable to read {}", job.xml_path.display()))?;
         let parsed_metadata = serde_json::from_str::<ParsedEmailMetadata>(&json_payload)
             .with_context(|| format!("unable to parse {}", job.json_path.display()))?;
-        let attachment_inputs = self
-            .build_attachment_inputs(client, job, &parsed_metadata)
-            .await?;
+        let attachment_inputs = self.build_attachment_inputs(job, &parsed_metadata).await?;
 
-        let request = build_responses_request(
-            &self.config.ai_model,
-            &self.config.ai_prompt_cache_prefix,
+        let request = build_messages_request(
+            &self.config,
             agents,
             &job.account_name,
             &job.stem,
@@ -245,11 +249,6 @@ impl EnrichmentRunner {
             input_hash,
             model: self.config.ai_model.clone(),
             agents_file: self.agents_path.display().to_string(),
-            prompt_cache_key: build_prompt_cache_key(
-                &self.config.ai_prompt_cache_prefix,
-                &self.config.ai_model,
-                agents,
-            ),
             response_id: response.id,
             usage: response.usage,
             completed_at: Utc::now().to_rfc3339(),
@@ -269,20 +268,21 @@ impl EnrichmentRunner {
 
     async fn create_validated_response(
         &self,
-        client: &OpenAiClient,
+        client: &ClaudeClient,
         validator: &jsonschema::Validator,
         agents: &AgentsSpec,
         job: &EmailJob,
         json_payload: &str,
         xml_payload: &str,
         attachment_inputs: &[AttachmentSource],
-        initial_request: &ResponsesRequest,
+        initial_request: &MessagesRequest,
     ) -> Result<ResponseEnvelope> {
         let mut response = client
-            .create_response_with_retry(initial_request, self.config.ai_retry_count)
+            .create_message_with_retry(initial_request, self.config.ai_retry_count)
             .await?;
 
         for repair_attempt in 0..=self.config.ai_retry_count {
+            normalize_enum_casing(&mut response.output_json, &agents.folder_taxonomy);
             match self.validate_model_output(
                 validator,
                 &response.output_json,
@@ -298,8 +298,7 @@ impl EnrichmentRunner {
                         error.message
                     );
                     let repair_request = build_repair_request(
-                        &self.config.ai_model,
-                        &self.config.ai_prompt_cache_prefix,
+                        &self.config,
                         agents,
                         &job.account_name,
                         &job.stem,
@@ -310,7 +309,7 @@ impl EnrichmentRunner {
                         &error.message,
                     );
                     response = client
-                        .create_response_with_retry(&repair_request, self.config.ai_retry_count)
+                        .create_message_with_retry(&repair_request, self.config.ai_retry_count)
                         .await?;
                 }
                 Err(error) => return Err(anyhow!(error.message)),
@@ -322,7 +321,6 @@ impl EnrichmentRunner {
 
     async fn build_attachment_inputs(
         &self,
-        client: &OpenAiClient,
         job: &EmailJob,
         parsed_metadata: &ParsedEmailMetadata,
     ) -> Result<Vec<AttachmentSource>> {
@@ -428,18 +426,20 @@ impl EnrichmentRunner {
             .unwrap_or(false);
         let is_image = mime_type.starts_with("image/");
 
-        if is_image && self.config.ai_send_raw_images {
-            let uploaded = client.upload_file(path).await?;
-            return Ok(vec![AttachmentSource::PromptAndFile {
+        if is_image && self.config.ai_send_raw_images && is_claude_image_type(&mime_type) {
+            let bytes = fs::read(path)
+                .with_context(|| format!("unable to read attachment {}", path.display()))?;
+            return Ok(vec![AttachmentSource::PromptAndImage {
                 prompt: AttachmentPromptInput {
                     file_name,
-                    mime_type,
+                    mime_type: mime_type.clone(),
                     size,
-                    ingestion_mode: "raw_file".to_string(),
+                    ingestion_mode: "raw_image".to_string(),
                     extracted_text: None,
-                    note: Some("Attachment uploaded as raw file for model inspection".to_string()),
+                    note: Some("Attachment image sent inline for model inspection".to_string()),
                 },
-                file_id: uploaded.file_id,
+                media_type: mime_type,
+                data: BASE64.encode(bytes),
             }]);
         }
 
@@ -556,9 +556,10 @@ fn collect_classification_issues(
 #[derive(Debug, Clone)]
 enum AttachmentSource {
     PromptOnly(AttachmentPromptInput),
-    PromptAndFile {
+    PromptAndImage {
         prompt: AttachmentPromptInput,
-        file_id: String,
+        media_type: String,
+        data: String,
     },
 }
 
@@ -634,18 +635,32 @@ fn discover_account_jobs(
     Ok(jobs)
 }
 
-fn build_responses_request(
-    model: &str,
-    prompt_cache_prefix: &str,
+fn build_messages_request(
+    config: &Config,
     agents: &AgentsSpec,
     account_name: &str,
     email_stem: &str,
     json_payload: &str,
     xml_payload: &str,
     attachments: &[AttachmentSource],
-) -> ResponsesRequest {
-    let mut content = Vec::new();
-    content.push(ResponseContentItem::InputText {
+) -> MessagesRequest {
+    // Images go before the text that refers to them.
+    let mut content = attachments
+        .iter()
+        .filter_map(|attachment| match attachment {
+            AttachmentSource::PromptAndImage {
+                media_type, data, ..
+            } => Some(ContentBlock::Image {
+                source: ImageSource {
+                    kind: "base64",
+                    media_type: media_type.clone(),
+                    data: data.clone(),
+                },
+            }),
+            AttachmentSource::PromptOnly(_) => None,
+        })
+        .collect::<Vec<_>>();
+    content.push(ContentBlock::Text {
         text: build_primary_prompt(
             agents,
             account_name,
@@ -656,32 +671,11 @@ fn build_responses_request(
         ),
     });
 
-    for attachment in attachments {
-        if let AttachmentSource::PromptAndFile { file_id, .. } = attachment {
-            content.push(ResponseContentItem::InputFile {
-                file_id: file_id.clone(),
-            });
-        }
-    }
-
-    ResponsesRequest {
-        model: model.to_string(),
-        instructions: build_instructions(agents),
-        input: vec![ResponseInputItem {
-            role: "user".to_string(),
-            content,
-        }],
-        store: false,
-        prompt_cache_key: Some(build_prompt_cache_key(prompt_cache_prefix, model, agents)),
-        text: ResponseTextConfig {
-            format: json_schema_format("email_enrichment", agents.output_schema.clone()),
-        },
-    }
+    messages_request(config, agents, build_instructions(agents), content)
 }
 
 fn build_repair_request(
-    model: &str,
-    prompt_cache_prefix: &str,
+    config: &Config,
     agents: &AgentsSpec,
     account_name: &str,
     email_stem: &str,
@@ -690,40 +684,98 @@ fn build_repair_request(
     attachments: &[AttachmentSource],
     invalid_output_json: &Value,
     validation_error: &str,
-) -> ResponsesRequest {
+) -> MessagesRequest {
     let current_json = serde_json::to_string_pretty(invalid_output_json)
         .unwrap_or_else(|_| invalid_output_json.to_string());
 
-    ResponsesRequest {
-        model: model.to_string(),
-        instructions: build_repair_instructions(agents),
-        input: vec![ResponseInputItem {
-            role: "user".to_string(),
-            content: vec![ResponseContentItem::InputText {
-                text: format!(
-                    "{}\nValidation errors to fix:\n- {}\n\nCurrent invalid JSON:\n```json\n{}\n```\n",
-                    build_primary_prompt(
-                        agents,
-                        account_name,
-                        email_stem,
-                        json_payload,
-                        xml_payload,
-                        attachments,
-                    ),
-                    validation_error,
-                    current_json
-                ),
-            }],
+    let content = vec![ContentBlock::Text {
+        text: format!(
+            "{}\nValidation errors to fix:\n- {}\n\nCurrent invalid JSON:\n```json\n{}\n```\n",
+            build_primary_prompt(
+                agents,
+                account_name,
+                email_stem,
+                json_payload,
+                xml_payload,
+                attachments,
+            ),
+            validation_error,
+            current_json
+        ),
+    }];
+
+    messages_request(config, agents, build_repair_instructions(agents), content)
+}
+
+fn messages_request(
+    config: &Config,
+    agents: &AgentsSpec,
+    instructions: String,
+    content: Vec<ContentBlock>,
+) -> MessagesRequest {
+    MessagesRequest {
+        model: config.ai_model.clone(),
+        max_tokens: config.ai_max_tokens,
+        system: vec![SystemBlock::cached_text(instructions)],
+        messages: vec![Message {
+            role: "user",
+            content,
         }],
-        store: false,
-        prompt_cache_key: Some(format!(
-            "{}:repair",
-            build_prompt_cache_key(prompt_cache_prefix, model, agents)
-        )),
-        text: ResponseTextConfig {
-            format: json_schema_format("email_enrichment_repair", agents.output_schema.clone()),
+        output_config: OutputConfig {
+            effort: config.ai_effort.clone(),
+            format: json_schema_format(agents.api_output_schema.clone()),
         },
     }
+}
+
+/// Structured outputs don't guarantee the capitalization of enum values:
+/// map a value that differs only by case back to its canonical spelling.
+fn normalize_enum_casing(value: &mut Value, folder_taxonomy: &BTreeMap<String, Vec<String>>) {
+    fn canonical<'a>(
+        current: &str,
+        allowed: impl IntoIterator<Item = &'a String>,
+    ) -> Option<String> {
+        allowed
+            .into_iter()
+            .find(|candidate| candidate.eq_ignore_ascii_case(current))
+            .cloned()
+    }
+    fn fix(field: Option<&mut Value>, allowed: &[String]) {
+        if let Some(field) = field
+            && let Some(current) = field.as_str()
+            && let Some(fixed) = canonical(current, allowed)
+        {
+            *field = Value::String(fixed);
+        }
+    }
+
+    let importance = vec!["HAUTE".to_string(), "BASSE".to_string()];
+    fix(value.get_mut("email_importance"), &importance);
+    let main_folders = folder_taxonomy.keys().cloned().collect::<Vec<_>>();
+    let Some(attachments) = value
+        .get_mut("attachment_summaries")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for attachment in attachments {
+        fix(attachment.get_mut("importance"), &importance);
+        fix(attachment.get_mut("main_folder"), &main_folders);
+        let sub_folders = attachment
+            .get("main_folder")
+            .and_then(Value::as_str)
+            .and_then(|main| folder_taxonomy.get(main))
+            .cloned()
+            .unwrap_or_default();
+        fix(attachment.get_mut("sub_folder"), &sub_folders);
+    }
+}
+
+fn is_claude_image_type(mime_type: &str) -> bool {
+    matches!(
+        mime_type,
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    )
 }
 
 fn build_instructions(agents: &AgentsSpec) -> String {
@@ -771,7 +823,7 @@ fn build_primary_prompt(
         .iter()
         .map(|attachment| match attachment {
             AttachmentSource::PromptOnly(prompt) => json!(prompt),
-            AttachmentSource::PromptAndFile { prompt, .. } => json!(prompt),
+            AttachmentSource::PromptAndImage { prompt, .. } => json!(prompt),
         })
         .collect::<Vec<_>>();
     let metadata_json = compact_json_for_prompt(json_payload);
@@ -809,15 +861,6 @@ fn compact_json_for_prompt(value: &str) -> String {
     }
 
     serde_json::to_string(&json).unwrap_or_else(|_| value.to_string())
-}
-
-fn build_prompt_cache_key(prompt_cache_prefix: &str, model: &str, agents: &AgentsSpec) -> String {
-    format!(
-        "{}:{}:{}",
-        prompt_cache_prefix.trim(),
-        model.trim(),
-        &agents.cache_fingerprint[..16]
-    )
 }
 
 fn extract_xml_content_for_prompt(xml_payload: &str) -> String {
@@ -983,8 +1026,6 @@ mod tests {
             account_filter: None,
             dry_run: true,
         };
-        let client =
-            OpenAiClient::new("test".to_string(), Some("http://127.0.0.1:1"), 1, 0).unwrap();
         let job = EmailJob {
             account_name: "test".to_string(),
             folder: PathBuf::new(),
@@ -998,7 +1039,7 @@ mod tests {
         }]}))
         .unwrap();
         let inputs = runner
-            .build_attachment_inputs(&client, &job, &metadata)
+            .build_attachment_inputs(&job, &metadata)
             .await
             .unwrap();
         assert_eq!(inputs.len(), 1);
@@ -1021,7 +1062,7 @@ mod tests {
         }]}))
         .unwrap();
         let inputs = runner
-            .build_attachment_inputs(&client, &job, &metadata)
+            .build_attachment_inputs(&job, &metadata)
             .await
             .unwrap();
         let AttachmentSource::PromptOnly(input) = &inputs[0] else {
@@ -1077,15 +1118,16 @@ mod tests {
         let agents = AgentsSpec {
             instructions: "## Goal\nTest".to_string(),
             output_schema: serde_json::json!({"type":"object"}),
+            api_output_schema: serde_json::json!({"type":"object"}),
             folder_taxonomy: BTreeMap::from([(
                 "SCI_LES_ROSES".to_string(),
                 vec!["LEGAL".to_string()],
             )]),
-            cache_fingerprint: "1234567890abcdef1234567890abcdef".to_string(),
         };
+        let config: Config =
+            serde_json::from_value(json!({"emailFolder":"/unused", "accounts":[]})).unwrap();
         let request = build_repair_request(
-            "gpt-4o-mini",
-            "ai-enrich",
+            &config,
             &agents,
             "Compte",
             "Sujet",
@@ -1096,16 +1138,40 @@ mod tests {
             "invalid subfolder",
         );
 
-        let text = match &request.input[0].content[0] {
-            ResponseContentItem::InputText { text } => text,
-            _ => panic!("expected input text"),
+        let text = match &request.messages[0].content[0] {
+            ContentBlock::Text { text } => text,
+            _ => panic!("expected text"),
         };
         assert!(text.contains("Validation errors to fix"));
         assert!(text.contains("invalid subfolder"));
         assert!(text.contains("\"file_name\": \"doc.docx\""));
-        assert_eq!(
-            request.prompt_cache_key.as_deref(),
-            Some("ai-enrich:gpt-4o-mini:1234567890abcdef:repair")
+        assert_eq!(request.model, "claude-haiku-5-5");
+        assert!(
+            request.system[0]
+                .text
+                .contains("correcting a previous JSON output")
         );
+    }
+
+    #[test]
+    fn normalizes_enum_casing_from_model_output() {
+        let taxonomy = BTreeMap::from([(
+            "SCI_LES_ROSES".to_string(),
+            vec!["LEGAL".to_string(), "LOCATION".to_string()],
+        )]);
+        let mut value = json!({
+            "email_importance": "Haute",
+            "attachment_summaries": [{
+                "importance": "basse",
+                "main_folder": "Sci_les_roses",
+                "sub_folder": "Location"
+            }]
+        });
+        normalize_enum_casing(&mut value, &taxonomy);
+        assert_eq!(value["email_importance"], "HAUTE");
+        let attachment = &value["attachment_summaries"][0];
+        assert_eq!(attachment["importance"], "BASSE");
+        assert_eq!(attachment["main_folder"], "SCI_LES_ROSES");
+        assert_eq!(attachment["sub_folder"], "LOCATION");
     }
 }

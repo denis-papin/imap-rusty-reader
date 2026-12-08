@@ -5,14 +5,14 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 const DEFAULT_DEFINITION_PATH: &str = "./config.yml";
-const DEFAULT_MODEL: &str = "gpt-4o-mini";
+const DEFAULT_MODEL: &str = "claude-haiku-5-5";
 const DEFAULT_OUTPUT_SUFFIX: &str = ".ai.json";
 const DEFAULT_MAX_ATTACHMENT_BYTES: usize = 2_000_000;
 const DEFAULT_MAX_ATTACHMENTS_PER_EMAIL: usize = 12;
 const DEFAULT_RETRY_COUNT: usize = 2;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 const DEFAULT_REQUEST_DELAY_MS: u64 = 0;
-const DEFAULT_PROMPT_CACHE_PREFIX: &str = "ai-enrich";
+const DEFAULT_MAX_TOKENS: u32 = 16_000;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -49,11 +49,12 @@ pub struct Config {
     pub ai_timeout_seconds: u64,
     #[serde(rename = "aiRequestDelayMs", default = "default_ai_request_delay_ms")]
     pub ai_request_delay_ms: u64,
-    #[serde(
-        rename = "aiPromptCachePrefix",
-        default = "default_ai_prompt_cache_prefix"
-    )]
-    pub ai_prompt_cache_prefix: String,
+    #[serde(rename = "aiMaxTokens", default = "default_ai_max_tokens")]
+    pub ai_max_tokens: u32,
+    /// Optional `output_config.effort` (low, medium, high, xhigh, max).
+    /// Omitted by default: the model default applies (`medium` on Haiku 5.5).
+    #[serde(rename = "aiEffort")]
+    pub ai_effort: Option<String>,
     #[serde(rename = "aiApiKey")]
     pub ai_api_key: Option<String>,
     #[serde(rename = "aiBaseUrl")]
@@ -133,8 +134,8 @@ fn default_ai_request_delay_ms() -> u64 {
     DEFAULT_REQUEST_DELAY_MS
 }
 
-fn default_ai_prompt_cache_prefix() -> String {
-    DEFAULT_PROMPT_CACHE_PREFIX.to_string()
+fn default_ai_max_tokens() -> u32 {
+    DEFAULT_MAX_TOKENS
 }
 
 pub fn load_runtime_config(

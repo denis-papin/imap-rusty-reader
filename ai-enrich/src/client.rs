@@ -1,17 +1,17 @@
-use std::fs;
-use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use regex::Regex;
 use reqwest::StatusCode;
-use reqwest::multipart::{Form, Part};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
+const ANTHROPIC_VERSION: &str = "2026-10-21";
+
+/// Minimal Claude Messages API client (raw HTTP: there is no official Rust SDK).
 #[derive(Debug)]
-pub struct OpenAiClient {
+pub struct ClaudeClient {
     http: reqwest::Client,
     api_key: String,
     base_url: String,
@@ -27,13 +27,7 @@ pub struct ResponseEnvelope {
 }
 
 #[derive(Debug, Clone)]
-pub struct UploadedFile {
-    pub file_id: String,
-}
-
-#[derive(Debug, Clone)]
 struct ApiError {
-    operation: &'static str,
     status: StatusCode,
     body: String,
     retryable: bool,
@@ -49,8 +43,8 @@ impl std::fmt::Display for ApiError {
         };
         write!(
             f,
-            "OpenAI {} failed ({}, {}): {}",
-            self.operation, self.status, retry_hint, self.body
+            "Claude Messages API failed ({}, {}): {}",
+            self.status, retry_hint, self.body
         )
     }
 }
@@ -58,37 +52,63 @@ impl std::fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 #[derive(Debug, Serialize)]
-pub struct ResponsesRequest {
+pub struct MessagesRequest {
     pub model: String,
-    pub instructions: String,
-    pub input: Vec<ResponseInputItem>,
-    pub store: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_key: Option<String>,
-    pub text: ResponseTextConfig,
+    pub max_tokens: u32,
+    pub system: Vec<SystemBlock>,
+    pub messages: Vec<Message>,
+    pub output_config: OutputConfig,
 }
 
 #[derive(Debug, Serialize)]
-pub struct ResponseTextConfig {
+pub struct SystemBlock {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub text: String,
+    pub cache_control: Value,
+}
+
+impl SystemBlock {
+    /// A cached system prompt: the instructions derived from AGENTS.md are
+    /// identical for every email, so later requests read them from the cache.
+    pub fn cached_text(text: String) -> Self {
+        Self {
+            kind: "text",
+            text,
+            cache_control: json!({ "type": "ephemeral" }),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct OutputConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub format: Value,
 }
 
 #[derive(Debug, Serialize)]
-pub struct ResponseInputItem {
-    pub role: String,
-    pub content: Vec<ResponseContentItem>,
+pub struct Message {
+    pub role: &'static str,
+    pub content: Vec<ContentBlock>,
 }
 
 #[derive(Debug, Serialize)]
-#[serde(tag = "type")]
-pub enum ResponseContentItem {
-    #[serde(rename = "input_text")]
-    InputText { text: String },
-    #[serde(rename = "input_file")]
-    InputFile { file_id: String },
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ContentBlock {
+    Text { text: String },
+    Image { source: ImageSource },
 }
 
-impl OpenAiClient {
+#[derive(Debug, Serialize)]
+pub struct ImageSource {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub media_type: String,
+    pub data: String,
+}
+
+impl ClaudeClient {
     pub fn new(
         api_key: String,
         base_url: Option<&str>,
@@ -98,9 +118,9 @@ impl OpenAiClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_seconds))
             .build()
-            .with_context(|| "unable to build OpenAI HTTP client")?;
+            .with_context(|| "unable to build Claude HTTP client")?;
         let base_url = base_url
-            .unwrap_or("https://api.openai.com/v1")
+            .unwrap_or(DEFAULT_BASE_URL)
             .trim_end_matches('/')
             .to_string();
 
@@ -113,65 +133,21 @@ impl OpenAiClient {
         })
     }
 
-    pub async fn upload_file(&self, path: &Path) -> Result<UploadedFile> {
-        self.wait_for_request_slot().await;
-        let file_name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("attachment.bin")
-            .to_string();
-        let bytes = fs::read(path)
-            .with_context(|| format!("unable to read attachment {}", path.display()))?;
-
-        let part = Part::bytes(bytes).file_name(file_name);
-        let form = Form::new().text("purpose", "user_data").part("file", part);
-        let url = format!("{}/files", self.base_url);
-        let response = self
-            .http
-            .post(url)
-            .bearer_auth(&self.api_key)
-            .multipart(form)
-            .send()
-            .await
-            .with_context(|| format!("OpenAI file upload failed for {}", path.display()))?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = response
-            .text()
-            .await
-            .with_context(|| "unable to read OpenAI file upload response body")?;
-
-        if !status.is_success() {
-            return Err(classify_api_error("file upload", status, &headers, body).into());
-        }
-
-        let payload: Value = serde_json::from_str(&body)
-            .with_context(|| "unable to parse OpenAI file upload response JSON")?;
-        let file_id = payload
-            .get("id")
-            .and_then(Value::as_str)
-            .map(|value| value.to_string())
-            .ok_or_else(|| anyhow!("OpenAI file upload response missing id"))?;
-        Ok(UploadedFile { file_id })
-    }
-
-    pub async fn create_response_with_retry(
+    pub async fn create_message_with_retry(
         &self,
-        request: &ResponsesRequest,
+        request: &MessagesRequest,
         retry_count: usize,
     ) -> Result<ResponseEnvelope> {
         let mut attempt = 0usize;
         loop {
-            match self.create_response(request).await {
+            match self.create_message(request).await {
                 Ok(response) => return Ok(response),
                 Err(error) if error.retryable && attempt < retry_count => {
                     attempt += 1;
-                    let delay = error.retry_after.unwrap_or_else(|| {
-                        let delay_seconds = attempt as u64;
-                        Duration::from_secs(delay_seconds)
-                    });
-                    log::warn!("💣 OpenAI call failed, retry {attempt}/{retry_count}: {error}");
+                    let delay = error
+                        .retry_after
+                        .unwrap_or_else(|| Duration::from_secs(2u64.pow(attempt as u32)));
+                    log::warn!("💣 Claude call failed, retry {attempt}/{retry_count}: {error}");
                     tokio::time::sleep(delay).await;
                 }
                 Err(error) => return Err(error.into()),
@@ -179,21 +155,21 @@ impl OpenAiClient {
         }
     }
 
-    async fn create_response(
+    async fn create_message(
         &self,
-        request: &ResponsesRequest,
+        request: &MessagesRequest,
     ) -> std::result::Result<ResponseEnvelope, ApiError> {
         self.wait_for_request_slot().await;
-        let url = format!("{}/responses", self.base_url);
+        let url = format!("{}/messages", self.base_url);
         let response = self
             .http
             .post(url)
-            .bearer_auth(&self.api_key)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
             .json(request)
             .send()
             .await
             .map_err(|error| ApiError {
-                operation: "Responses API",
                 status: StatusCode::REQUEST_TIMEOUT,
                 body: format!("request transport error: {error:#}"),
                 retryable: true,
@@ -203,35 +179,25 @@ impl OpenAiClient {
         let status = response.status();
         let headers = response.headers().clone();
         let body = response.text().await.map_err(|error| ApiError {
-            operation: "Responses API",
             status,
             body: format!("unable to read response body: {error:#}"),
-            retryable: matches!(
-                status,
-                StatusCode::TOO_MANY_REQUESTS
-                    | StatusCode::INTERNAL_SERVER_ERROR
-                    | StatusCode::BAD_GATEWAY
-                    | StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::GATEWAY_TIMEOUT
-            ),
+            retryable: is_retryable_status(status),
             retry_after: None,
         })?;
 
         if !status.is_success() {
-            return Err(classify_api_error("Responses API", status, &headers, body));
+            return Err(classify_api_error(status, &headers, body));
         }
 
         let payload: Value = serde_json::from_str(&body).map_err(|error| ApiError {
-            operation: "Responses API",
             status,
-            body: format!("unable to parse OpenAI Responses API JSON body: {error:#}"),
+            body: format!("unable to parse Claude Messages API JSON body: {error:#}"),
             retryable: false,
             retry_after: None,
         })?;
         let output_json = extract_output_json(&payload).map_err(|error| ApiError {
-            operation: "Responses API",
             status,
-            body: format!("unable to extract JSON payload: {error:#}"),
+            body: format!("{error:#}"),
             retryable: false,
             retry_after: None,
         })?;
@@ -255,7 +221,7 @@ impl OpenAiClient {
             let mut last_request_at = self
                 .last_request_at
                 .lock()
-                .expect("OpenAiClient request delay mutex poisoned");
+                .expect("ClaudeClient request delay mutex poisoned");
             let now = Instant::now();
             let delay = match *last_request_at {
                 Some(previous) => {
@@ -273,47 +239,38 @@ impl OpenAiClient {
             let mut last_request_at = self
                 .last_request_at
                 .lock()
-                .expect("OpenAiClient request delay mutex poisoned");
+                .expect("ClaudeClient request delay mutex poisoned");
             *last_request_at = Some(Instant::now());
         }
     }
 }
 
+/// 408, 409, 429, 5xx and 529 (overloaded) are transient on the Claude API.
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 409 | 429 | 500..=599)
+}
+
 fn classify_api_error(
-    operation: &'static str,
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,
     body: String,
 ) -> ApiError {
-    let payload = serde_json::from_str::<Value>(&body).ok();
-    let error = payload
-        .as_ref()
-        .and_then(|value| value.get("error"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let error_code = error.get("code").and_then(Value::as_str);
-    let error_type = error.get("type").and_then(Value::as_str);
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or(body.as_str());
-
-    let retryable = match status {
-        StatusCode::TOO_MANY_REQUESTS => {
-            error_code != Some("insufficient_quota") && error_type != Some("insufficient_quota")
-        }
-        StatusCode::INTERNAL_SERVER_ERROR
-        | StatusCode::BAD_GATEWAY
-        | StatusCode::SERVICE_UNAVAILABLE
-        | StatusCode::GATEWAY_TIMEOUT
-        | StatusCode::REQUEST_TIMEOUT => true,
-        _ => false,
+    // The API can override the default decision with `x-should-retry`.
+    let retryable = match headers
+        .get("x-should-retry")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("true") => true,
+        Some("false") => false,
+        _ => is_retryable_status(status),
     };
-
-    let retry_after = parse_retry_after(headers, message);
+    let retry_after = headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
 
     ApiError {
-        operation,
         status,
         body,
         retryable,
@@ -321,73 +278,135 @@ fn classify_api_error(
     }
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap, message: &str) -> Option<Duration> {
-    if let Some(value) = headers
-        .get("retry-after-ms")
-        .and_then(|value| value.to_str().ok())
-    {
-        if let Ok(milliseconds) = value.parse::<u64>() {
-            return Some(Duration::from_millis(milliseconds));
-        }
-    }
-    if let Some(value) = headers
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-    {
-        if let Ok(seconds) = value.parse::<u64>() {
-            return Some(Duration::from_secs(seconds));
-        }
-    }
-
-    let regex = Regex::new(r"Please try again in (\d+)(ms|s)").expect("invalid regex");
-    let captures = regex.captures(message)?;
-    let amount = captures.get(1)?.as_str().parse::<u64>().ok()?;
-    let unit = captures.get(2)?.as_str();
-    match unit {
-        "ms" => Some(Duration::from_millis(amount)),
-        "s" => Some(Duration::from_secs(amount)),
-        _ => None,
-    }
-}
-
 fn extract_output_json(payload: &Value) -> Result<Value> {
-    if let Some(text) = payload.get("output_text").and_then(Value::as_str) {
-        return serde_json::from_str(text)
-            .with_context(|| "unable to parse top-level output_text as JSON");
-    }
-
-    let items = payload
-        .get("output")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("OpenAI response missing output array"))?;
-    for item in items {
-        let Some(content_items) = item.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for content in content_items {
-            if let Some(text) = content.get("text").and_then(Value::as_str) {
-                if let Ok(json_payload) = serde_json::from_str::<Value>(text) {
-                    return Ok(json_payload);
-                }
-            }
-            if let Some(arguments) = content.get("arguments").and_then(Value::as_str) {
-                if let Ok(json_payload) = serde_json::from_str::<Value>(arguments) {
-                    return Ok(json_payload);
-                }
-            }
+    let stop_reason = payload
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match stop_reason {
+        "refusal" => {
+            let details = payload
+                .get("stop_details")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "no details".to_string());
+            return Err(anyhow!("Claude declined the request (refusal): {details}"));
         }
+        "max_tokens" => {
+            return Err(anyhow!(
+                "Claude output was cut off by max_tokens; raise `aiMaxTokens`"
+            ));
+        }
+        _ => {}
     }
 
-    Err(anyhow!(
-        "OpenAI response did not contain a parsable JSON result in output_text/content"
-    ))
+    // With `output_config.format`, the JSON is in the text blocks; thinking
+    // blocks may precede them and are skipped.
+    let text = payload
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("Claude response missing content array"))?
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect::<String>();
+    if text.trim().is_empty() {
+        return Err(anyhow!(
+            "Claude response contained no text block (stop_reason: {stop_reason})"
+        ));
+    }
+
+    serde_json::from_str(&text).with_context(|| "unable to parse Claude text output as JSON")
 }
 
-pub fn json_schema_format(name: &str, schema: Value) -> Value {
+pub fn json_schema_format(schema: Value) -> Value {
     json!({
         "type": "json_schema",
-        "name": name,
-        "strict": true,
         "schema": schema,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_json_after_thinking_block() {
+        let payload = json!({
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "x"},
+                {"type": "text", "text": "{\"email_summary\":\"ok\"}"}
+            ]
+        });
+        assert_eq!(
+            extract_output_json(&payload).unwrap(),
+            json!({"email_summary": "ok"})
+        );
+    }
+
+    #[test]
+    fn reports_refusal_and_truncation() {
+        let refusal = json!({"stop_reason": "refusal", "content": []});
+        assert!(
+            extract_output_json(&refusal)
+                .unwrap_err()
+                .to_string()
+                .contains("refusal")
+        );
+        let truncated =
+            json!({"stop_reason": "max_tokens", "content": [{"type":"text","text":"{"}]});
+        assert!(
+            extract_output_json(&truncated)
+                .unwrap_err()
+                .to_string()
+                .contains("aiMaxTokens")
+        );
+    }
+
+    #[test]
+    fn serializes_messages_request_shape() {
+        let request = MessagesRequest {
+            model: "claude-haiku-5-5".to_string(),
+            max_tokens: 16000,
+            system: vec![SystemBlock::cached_text("rules".to_string())],
+            messages: vec![Message {
+                role: "user",
+                content: vec![
+                    ContentBlock::Image {
+                        source: ImageSource {
+                            kind: "base64",
+                            media_type: "image/png".to_string(),
+                            data: "AAAA".to_string(),
+                        },
+                    },
+                    ContentBlock::Text {
+                        text: "hello".to_string(),
+                    },
+                ],
+            }],
+            output_config: OutputConfig {
+                effort: None,
+                format: json_schema_format(json!({"type": "object"})),
+            },
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(value["messages"][0]["content"][0]["type"], "image");
+        assert_eq!(
+            value["messages"][0]["content"][0]["source"]["type"],
+            "base64"
+        );
+        assert_eq!(value["messages"][0]["content"][1]["type"], "text");
+        assert_eq!(value["output_config"]["format"]["type"], "json_schema");
+        assert!(value["output_config"].get("effort").is_none());
+    }
+
+    #[test]
+    fn classifies_overloaded_as_retryable() {
+        let headers = reqwest::header::HeaderMap::new();
+        let error = classify_api_error(StatusCode::from_u16(529).unwrap(), &headers, String::new());
+        assert!(error.retryable);
+        let error = classify_api_error(StatusCode::BAD_REQUEST, &headers, String::new());
+        assert!(!error.retryable);
+    }
 }

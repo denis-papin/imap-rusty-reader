@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 cobra-config = { path = "../cobra-config" }
 anyhow.workspace = true
+base64 = "0.22"
 chrono.workspace = true
 clap.workspace = true
 env_logger.workspace = true

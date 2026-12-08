@@ -1,8 +1,8 @@
 emailFolder: /mnt/backup/EMAILS_FOLDER
 parseIaFolder: _parse-ai
 aiEnabled: true
-aiApiKey: "=${OPENAI_API_KEY}"
-aiModel: gpt-4o-mini
+aiApiKey: "=${ANTHROPIC_API_KEY}"
+aiModel: claude-haiku-5-5
 aiAgentsFile: ./AGENTS.md
 aiOutputSuffix: .ai.json
 dropboxRootFolder: COBRA_TEST

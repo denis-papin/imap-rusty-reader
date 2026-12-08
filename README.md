@@ -5,7 +5,7 @@
 Ce dépôt est maintenant un workspace Cargo avec quatre programmes :
 - `imap-rusty-reader` : lit un ou plusieurs comptes IMAP et sauvegarde les emails au format `.eml`
 - `parse-ia` : relit les `.eml` déjà sauvegardés, extrait les métadonnées et les pièces jointes dans un dossier configuré par `parseIaFolder`
-- `ai-enrich` : relit les dossiers produits par `parse-ia`, appelle OpenAI et écrit un JSON enrichi conforme à un schéma défini par `AGENTS.md`
+- `ai-enrich` : relit les dossiers produits par `parse-ia`, appelle l’API Claude et écrit un JSON enrichi conforme à un schéma défini par `AGENTS.md`
 - `dropbox-filer` : relit les dossiers produits par `parse-ia` et `ai-enrich`, puis range les pièces jointes dans Dropbox selon le `main_folder`, le `sub_folder` et le `proposed_file_name` de chaque pièce jointe
 
 `imap-rusty-reader` est une réécriture Rust moderne du projet Java `imap-reader`.
@@ -37,8 +37,8 @@ Exemple :
 emailFolder: /mnt/backup/EMAILS_FOLDER
 parseIaFolder: _parse-ai
 aiEnabled: true
-aiApiKey: "=${OPENAI_API_KEY}"
-aiModel: gpt-4o-mini
+aiApiKey: "=${ANTHROPIC_API_KEY}"
+aiModel: claude-haiku-5-5
 aiAgentsFile: ./AGENTS.md
 aiOutputSuffix: .ai.json
 dropboxRootFolder: COBRA_TEST
@@ -75,17 +75,19 @@ Les variables Dropbox standard déjà exportées gardent la priorité sur les ch
 - `emailFolder` : dossier racine de sauvegarde des emails
 - `parseIaFolder` : sous-dossier où `parse-ia` écrit les JSON/XML/pièces jointes ; par défaut `parse-ai`
 - `aiEnabled` : active ou désactive `ai-enrich` ; par défaut `false`
-- `aiModel` : modèle OpenAI utilisé par `ai-enrich` ; par défaut `gpt-4o-mini`
+- `aiModel` : modèle Claude utilisé par `ai-enrich` ; par défaut `claude-haiku-5-5`. Une valeur qui ne commence pas par `claude-` provoque une erreur
 - `aiAgentsFile` : chemin vers le fichier `AGENTS.md` utilisé pour piloter le schéma JSON et les règles métier
 - `aiOutputSuffix` : suffixe du fichier JSON enrichi ; par défaut `.ai.json`
 - `aiMaxAttachmentBytes` : taille maximale d’une pièce jointe envoyable au modèle
 - `aiMaxAttachmentsPerEmail` : nombre maximal de pièces jointes prises en compte par email
 - `aiSendRawPdf` : option legacy, les PDF sont maintenant traités par `parse-ia` et ne sont plus uploadés bruts par `ai-enrich`
-- `aiSendRawImages` : si `true`, `ai-enrich` peut uploader les images brutes vers OpenAI
+- `aiSendRawImages` : si `true`, `ai-enrich` envoie à Claude les images JPEG, PNG, GIF et WebP, encodées en base64 dans la requête
 - `aiRetryCount` : nombre de retries API en cas d’échec temporaire
-- `aiTimeoutSeconds` : timeout HTTP pour un appel OpenAI
-- `aiRequestDelayMs` : délai minimal en millisecondes entre deux appels OpenAI successifs
-- `aiPromptCachePrefix` : préfixe stable utilisé pour favoriser le prompt caching OpenAI sur le bloc d’instructions dérivé de `AGENTS.md`
+- `aiTimeoutSeconds` : timeout HTTP pour un appel à Claude
+- `aiRequestDelayMs` : délai minimal en millisecondes entre deux appels à Claude successifs
+- `aiMaxTokens` : nombre maximal de tokens de la réponse ; par défaut `16000`
+- `aiEffort` : niveau d’effort Claude (`low`, `medium`, `high`, `xhigh`, `max`) ; absent par défaut, le modèle applique alors son niveau par défaut (`medium` pour Haiku 5.5)
+- `aiBaseUrl` : URL de base de l’API ; par défaut `https://api.anthropic.com/v1`
 - `dropboxRootFolder` : dossier racine cible dans Dropbox pour `dropbox-filer`
 - `dropboxAccessToken` : token d’accès Dropbox déjà prêt, en alternative aux variables d’environnement
 - `dropboxAppKey` : app key Dropbox, utilisable avec `dropboxAppSecret` et `dropboxRefreshToken`
@@ -212,30 +214,30 @@ Pour chaque dossier email contenant :
 - `<email>.xml`
 - éventuellement des pièces jointes
 
-il appelle OpenAI via la Responses API et écrit :
+il appelle l’API Messages de Claude et écrit :
 - `<email>.ai.json` : résultat structuré final
 - `<email>.ai.meta.json` : métadonnées d’exécution et hash d’entrée
 - `<email>.ai.error.json` : diagnostic si un email échoue
 
 Par défaut :
-- la clé API est lue depuis `aiApiKey`, ou depuis `OPENAI_API_KEY` si le champ est omis
+- la clé API est lue depuis `aiApiKey`, ou depuis `ANTHROPIC_API_KEY` si le champ est omis
 - les pièces jointes texte sont injectées sous forme de texte
-- les PDF sont extraits côté `parse-ia` et `ai-enrich` réutilise ce texte ; le PDF brut n’est plus envoyé à OpenAI
+- les PDF sont extraits côté `parse-ia` et `ai-enrich` réutilise ce texte ; le PDF brut n’est pas envoyé à Claude
 - les images brutes sont désactivées sauf si `aiSendRawImages: true`
 - la sortie IA classe chaque pièce jointe avec son propre couple `main_folder` / `sub_folder`
-- `ai-enrich` envoie une `prompt_cache_key` stable pour favoriser le prompt caching sur les instructions communes
+- la réponse est contrainte par le schéma JSON (`output_config.format`) ; les instructions dérivées de `AGENTS.md` forment un prompt système mis en cache, facturé à prix réduit sur les appels suivants
 
 ### Lancer ai-enrich
 ```bash
-OPENAI_API_KEY=... cargo run -p ai-enrich -- /chemin/vers/config.yml
+ANTHROPIC_API_KEY=... cargo run -p ai-enrich -- /chemin/vers/config.yml
 ```
 
 Options utiles :
 ```bash
-OPENAI_API_KEY=... cargo run -p ai-enrich -- /chemin/vers/config.yml --account "Denis 1 Fastmail"
-OPENAI_API_KEY=... cargo run -p ai-enrich -- /chemin/vers/config.yml --force
-OPENAI_API_KEY=... cargo run -p ai-enrich -- /chemin/vers/config.yml --dry-run
-OPENAI_API_KEY=... cargo run -p ai-enrich -- /chemin/vers/config.yml --agents /chemin/vers/AGENTS.md
+ANTHROPIC_API_KEY=... cargo run -p ai-enrich -- /chemin/vers/config.yml --account "Denis 1 Fastmail"
+ANTHROPIC_API_KEY=... cargo run -p ai-enrich -- /chemin/vers/config.yml --force
+ANTHROPIC_API_KEY=... cargo run -p ai-enrich -- /chemin/vers/config.yml --dry-run
+ANTHROPIC_API_KEY=... cargo run -p ai-enrich -- /chemin/vers/config.yml --agents /chemin/vers/AGENTS.md
 ```
 
 ### Format attendu pour AGENTS.md
@@ -368,7 +370,7 @@ cargo test
 ## Fichiers importants
 - `ai-enrich/src/main.rs` : point d’entrée de l’enrichissement IA
 - `ai-enrich/src/agents.rs` : lecture de `AGENTS.md` et construction du schéma JSON strict
-- `ai-enrich/src/client.rs` : appels OpenAI Responses API et upload éventuel de fichiers
+- `ai-enrich/src/client.rs` : appels à l’API Messages de Claude
 - `ai-enrich/src/enrichment.rs` : scan des dossiers `parse-ia`, skip/idempotence, validation et écriture du résultat
 - `imap-rusty-reader/src/main.rs` : point d’entrée
 - `imap-rusty-reader/src/config.rs` : chargement de la configuration YAML

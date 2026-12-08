@@ -14,7 +14,7 @@ cargo run -p parse-ia -- /mnt/backup/imap-reader-conf/config.yml
 
 ### `ai-enrich`
 ```bash
-OPENAI_API_KEY=... cargo run -p ai-enrich -- /mnt/backup/imap-reader-conf/config.yml
+ANTHROPIC_API_KEY=... cargo run -p ai-enrich -- /mnt/backup/imap-reader-conf/config.yml
 ```
 
 ### `dropbox-filer`
@@ -45,7 +45,7 @@ cargo run -p parse-ia -- /mnt/backup/imap-reader-conf/config_test.yml
 
 ### `ai-enrich`
 ```bash
-OPENAI_API_KEY=... cargo run -p ai-enrich -- /mnt/backup/imap-reader-conf/config_test.yml
+ANTHROPIC_API_KEY=... cargo run -p ai-enrich -- /mnt/backup/imap-reader-conf/config_test.yml
 ```
 
 ### `dropbox-filer`
@@ -89,7 +89,7 @@ cargo run -p dropbox-filer -- /mnt/backup/imap-reader-conf/config_test.yml
 - `--limit`
   - ne traite que les `N` premiers dossiers trouvés
 - `--dry-run`
-  - prépare les requêtes sans appeler OpenAI
+  - prépare les requêtes sans appeler l’API Claude
   - écrit un aperçu `.ai.request.json`
 
 ### `dropbox-filer`
@@ -118,7 +118,7 @@ Dans `config.yml`, `password: "${PASS_GESTION_EXEMPLE_COM}"` utilise la variable
 ```
 
 ### `ai-enrich`
-- `OPENAI_API_KEY` par défaut, ou une variable choisie dans `aiApiKey`
+- `ANTHROPIC_API_KEY` par défaut, ou une variable choisie dans `aiApiKey`
 
 ### `dropbox-filer`
 - soit `DROPBOX_ACCESS_TOKEN`

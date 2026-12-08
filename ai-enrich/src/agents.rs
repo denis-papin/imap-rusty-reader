@@ -5,7 +5,6 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 const IMPORTANCE_VALUES: &[&str] = &["HAUTE", "BASSE"];
 
@@ -13,8 +12,11 @@ const IMPORTANCE_VALUES: &[&str] = &["HAUTE", "BASSE"];
 pub struct AgentsSpec {
     pub instructions: String,
     pub output_schema: Value,
+    /// Schema sent to the Claude API. Same as `output_schema` minus the
+    /// per-folder `anyOf` branches, which structured outputs reject next to
+    /// `type`/`properties`. The pairs are still checked locally.
+    pub api_output_schema: Value,
     pub folder_taxonomy: BTreeMap<String, Vec<String>>,
-    pub cache_fingerprint: String,
 }
 
 pub fn load_agents_spec(path: &Path) -> Result<AgentsSpec> {
@@ -34,9 +36,9 @@ pub fn load_agents_spec(path: &Path) -> Result<AgentsSpec> {
 
     Ok(AgentsSpec {
         instructions: build_compact_instructions(&raw_markdown, &folder_taxonomy),
+        api_output_schema: api_output_schema(&output_schema),
         output_schema,
         folder_taxonomy,
-        cache_fingerprint: compute_agents_fingerprint(&raw_markdown),
     })
 }
 
@@ -335,10 +337,15 @@ fn build_compact_instructions(
     sections.join("\n\n")
 }
 
-fn compute_agents_fingerprint(markdown: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(markdown.as_bytes());
-    format!("{:x}", hasher.finalize())
+pub fn api_output_schema(schema: &Value) -> Value {
+    let mut schema = schema.clone();
+    if let Some(items) = schema
+        .pointer_mut("/properties/attachment_summaries/items")
+        .and_then(Value::as_object_mut)
+    {
+        items.remove("anyOf");
+    }
+    schema
 }
 
 fn harden_objects(value: &mut Value) {
@@ -643,5 +650,63 @@ mod tests {
                     == Some(&json!(["LOCATION", "LEGAL"]))
                 && entry.pointer("/additionalProperties") == Some(&json!(false))
         }));
+
+        // The API schema keeps the flat item definition without the branches.
+        let api = api_output_schema(&hardened);
+        let items = api
+            .pointer("/properties/attachment_summaries/items")
+            .unwrap();
+        assert!(items.get("anyOf").is_none());
+        assert_eq!(
+            items.pointer("/properties/main_folder/enum"),
+            Some(&json!(["DENIS", "SCI_LES_ROSES"]))
+        );
+        assert!(
+            hardened
+                .pointer("/properties/attachment_summaries/items/anyOf")
+                .is_some()
+        );
+    }
+
+    /// Claude structured outputs reject `anyOf` next to `type`/`properties`,
+    /// and allow at most 16 union-typed and 24 optional parameters.
+    #[test]
+    fn example_agents_api_schema_fits_claude_limits() {
+        fn walk(value: &Value, unions: &mut usize, optional: &mut usize) {
+            match value {
+                Value::Object(map) => {
+                    assert!(
+                        !(map.contains_key("anyOf")
+                            && (map.contains_key("type") || map.contains_key("properties"))),
+                        "anyOf mixed with type/properties: {value}"
+                    );
+                    if map.contains_key("anyOf") || map.get("type").is_some_and(Value::is_array) {
+                        *unions += 1;
+                    }
+                    if let Some(properties) = map.get("properties").and_then(Value::as_object) {
+                        let required = map
+                            .get("required")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        *optional += properties
+                            .keys()
+                            .filter(|key| !required.iter().any(|r| r.as_str() == Some(key)))
+                            .count();
+                    }
+                    map.values().for_each(|child| walk(child, unions, optional));
+                }
+                Value::Array(items) => items.iter().for_each(|child| walk(child, unions, optional)),
+                _ => {}
+            }
+        }
+
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/AI_ENRICH_AGENTS.example.md");
+        let spec = load_agents_spec(&path).unwrap();
+        let (mut unions, mut optional) = (0, 0);
+        walk(&spec.api_output_schema, &mut unions, &mut optional);
+        assert!(unions <= 16, "{unions} union-typed parameters");
+        assert!(optional <= 24, "{optional} optional parameters");
     }
 }
