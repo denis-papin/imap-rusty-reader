@@ -2,3 +2,4 @@
 /.idea/
 /log.txt
 /.env
+__pycache__/
